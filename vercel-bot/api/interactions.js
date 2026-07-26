@@ -16,35 +16,8 @@ const DEFAULT_SYSTEM_PROMPT =
 
 const MAX_OUTPUT_TOKENS = Number(process.env.MAX_OUTPUT_TOKENS || 200);
 
-// Vercel: matikan body parser bawaan karena verifikasi signature
-// butuh RAW body (bukan JSON yang sudah di-parse).
-module.exports.config = {
-  api: {
-    bodyParser: false,
-  },
-};
-
-/**
- * Baca raw body dari request stream (dibutuhkan untuk verifikasi Ed25519).
- * @param {import('http').IncomingMessage} req
- * @returns {Promise<string>}
- */
-function getRawBody(req) {
-  return new Promise((resolve, reject) => {
-    let data = '';
-    req.on('data', (chunk) => {
-      data += chunk;
-    });
-    req.on('end', () => resolve(data));
-    req.on('error', reject);
-  });
-}
-
 /**
  * Edit pesan "thinking..." (hasil deferReply) menjadi jawaban final.
- * @param {string} applicationId
- * @param {string} interactionToken
- * @param {string} content
  */
 async function editOriginalReply(applicationId, interactionToken, content) {
   const url = `https://discord.com/api/v10/webhooks/${applicationId}/${interactionToken}/messages/@original`;
@@ -63,9 +36,6 @@ async function editOriginalReply(applicationId, interactionToken, content) {
 /**
  * Kirim follow-up message TAMBAHAN (untuk chunk ke-2, ke-3, dst kalau
  * respons AI kepanjangan dan harus displit menjadi >1 pesan).
- * @param {string} applicationId
- * @param {string} interactionToken
- * @param {string} content
  */
 async function sendFollowup(applicationId, interactionToken, content) {
   const url = `https://discord.com/api/v10/webhooks/${applicationId}/${interactionToken}`;
@@ -83,16 +53,7 @@ async function sendFollowup(applicationId, interactionToken, content) {
 
 /**
  * Proses command /tanya di BACKGROUND, setelah deferReply sudah dikirim.
- * Fungsi ini dipanggil lewat waitUntil() di handler utama — @vercel/functions
- * secara resmi menjamin promise ini akan ditunggu sampai selesai (atau
- * sampai batas maxDuration function) SEBELUM function benar-benar mati,
- * meskipun response HTTP awal (deferred) sudah terkirim ke Discord.
- *
- * PENTING: waitUntil tetap terikat pada `maxDuration` function (lihat
- * vercel.json) — kalau proses AI lebih lama dari itu, tetap akan
- * dipotong paksa. Ini bukan proses "selamanya di background" seperti
- * message queue sungguhan, cuma perpanjangan lifecycle request saat ini.
- * @param {{ applicationId: string, interactionToken: string, userId: string, userText: string }} params
+ * Dijalankan lewat waitUntil() di handler utama.
  */
 async function handleTanyaAsync({ applicationId, interactionToken, userId, userText }) {
   const systemPrompt = (process.env.SYSTEM_PROMPT || '').trim() || DEFAULT_SYSTEM_PROMPT;
@@ -116,14 +77,11 @@ async function handleTanyaAsync({ applicationId, interactionToken, userId, userT
       MAX_OUTPUT_TOKENS
     );
 
-    // Simpan history TIDAK menghentikan alur kalau gagal (fallback aman di redis.js).
     await appendHistory(userId, userText, text);
 
     const chunks = splitMessage(text);
-    // Chunk pertama pakai editReply (menggantikan pesan "thinking..." dari deferReply).
     await editOriginalReply(applicationId, interactionToken, chunks[0]);
 
-    // Chunk sisanya (kalau ada) dikirim sebagai followup message terpisah.
     for (let i = 1; i < chunks.length; i += 1) {
       // eslint-disable-next-line no-await-in-loop
       await sendFollowup(applicationId, interactionToken, chunks[i]);
@@ -140,87 +98,115 @@ async function handleTanyaAsync({ applicationId, interactionToken, userId, userT
   }
 }
 
-module.exports = async (req, res) => {
-  if (req.method !== 'POST') {
-    res.status(405).json({ error: 'Method not allowed' });
-    return;
-  }
-
-  const rawBody = await getRawBody(req);
-  const signature = req.headers['x-signature-ed25519'];
-  const timestamp = req.headers['x-signature-timestamp'];
-  const publicKey = process.env.DISCORD_PUBLIC_KEY;
-
-  const isValid = signature && timestamp && publicKey
-    ? await verifyKey(rawBody, signature, timestamp, publicKey)
-    : false;
-
-  if (!isValid) {
-    res.status(401).json({ error: 'Bad request signature' });
-    return;
-  }
-
-  let interaction;
-  try {
-    interaction = JSON.parse(rawBody);
-  } catch {
-    res.status(400).json({ error: 'Invalid JSON body' });
-    return;
-  }
-
-  // 1. Discord Endpoint Verification (wajib dijawab PONG tanpa syarat lain).
-  if (interaction.type === InteractionType.PING) {
-    res.status(200).json({ type: InteractionResponseType.PONG });
-    return;
-  }
-
-  // 2. Slash command /tanya
-  if (
-    interaction.type === InteractionType.APPLICATION_COMMAND &&
-    interaction.data?.name === 'tanya'
-  ) {
-    const userText = interaction.data.options?.find((opt) => opt.name === 'text')?.value?.trim();
-    const userId = interaction.member?.user?.id || interaction.user?.id;
-
-    if (!userText) {
-      res.status(200).json({
-        type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
-        data: { content: 'Tulis pertanyaanmu ya, contoh: `/tanya text: halo!`' },
+/**
+ * PENTING — perubahan format handler (bukan lagi `module.exports = (req, res) => {}`):
+ *
+ * Dokumentasi resmi Vercel & @vercel/functions SELALU mencontohkan waitUntil()
+ * dipakai di dalam handler format Web Standard Fetch API:
+ *   export default { fetch(request) { ... } }
+ * BUKAN format lama Express-style `(req, res)`. Format lama itu adalah
+ * compatibility layer, dan waitUntil() yang dipanggil di dalamnya tidak
+ * ter-attach dengan benar ke request context Fluid Compute — itu sebabnya
+ * versi sebelumnya "silent fail" (durasi 96ms, 0 outgoing request, tidak
+ * ada error yang muncul).
+ *
+ * Konsekuensi teknis dari migrasi ini:
+ * - req/res gaya Express (req.headers, res.status().json()) diganti
+ *   Request/Response standar Web API (request.headers.get(), new Response()).
+ * - Body harus dibaca lewat `await request.text()` (bukan stream manual),
+ *   ini justru lebih SEDERHANA dari getRawBody() versi sebelumnya.
+ * - Tidak perlu lagi `module.exports.config = { api: { bodyParser: false } }`
+ *   karena format Fetch API tidak melalui body-parser Express sama sekali.
+ */
+module.exports = {
+  async fetch(request) {
+    if (request.method !== 'POST') {
+      return new Response(JSON.stringify({ error: 'Method not allowed' }), {
+        status: 405,
+        headers: { 'Content-Type': 'application/json' },
       });
-      return;
     }
 
-    // 1. Balas DEFERRED dalam <3 detik (wajib, sesuai batas Discord).
-    res.status(200).json({
-      type: InteractionResponseType.DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE,
-    });
+    const rawBody = await request.text();
+    const signature = request.headers.get('x-signature-ed25519');
+    const timestamp = request.headers.get('x-signature-timestamp');
+    const publicKey = process.env.DISCORD_PUBLIC_KEY;
 
-    // 2. Proses AI di-BACKGROUND lewat waitUntil() dari @vercel/functions.
-    //    Ini fitur RESMI Vercel (bagian dari Fluid Compute, aktif default
-    //    di semua deployment baru termasuk Hobby/gratis): promise di
-    //    dalamnya dijamin ditunggu sampai selesai sebelum function benar-
-    //    benar mati, walau response HTTP sudah terkirim di atas.
-    //    Beda dengan sekadar `await` setelah res.json() (yang TIDAK
-    //    dijamin jalan) — waitUntil secara eksplisit memberi tahu runtime
-    //    Vercel untuk memperpanjang lifecycle request ini.
-    //
-    //    Batasnya: tetap terikat `maxDuration` di vercel.json. Kalau AI
-    //    provider lebih lambat dari maxDuration, proses akan dipotong
-    //    paksa sebelum sempat editReply.
-    waitUntil(
-      handleTanyaAsync({
-        applicationId: interaction.application_id,
-        interactionToken: interaction.token,
-        userId,
-        userText,
-      })
+    const isValid = signature && timestamp && publicKey
+      ? await verifyKey(rawBody, signature, timestamp, publicKey)
+      : false;
+
+    if (!isValid) {
+      return new Response(JSON.stringify({ error: 'Bad request signature' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    let interaction;
+    try {
+      interaction = JSON.parse(rawBody);
+    } catch {
+      return new Response(JSON.stringify({ error: 'Invalid JSON body' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    // 1. Discord Endpoint Verification (wajib dijawab PONG tanpa syarat lain).
+    if (interaction.type === InteractionType.PING) {
+      return new Response(JSON.stringify({ type: InteractionResponseType.PONG }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    // 2. Slash command /tanya
+    if (
+      interaction.type === InteractionType.APPLICATION_COMMAND &&
+      interaction.data?.name === 'tanya'
+    ) {
+      const userText = interaction.data.options?.find((opt) => opt.name === 'text')?.value?.trim();
+      const userId = interaction.member?.user?.id || interaction.user?.id;
+
+      if (!userText) {
+        return new Response(
+          JSON.stringify({
+            type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
+            data: { content: 'Tulis pertanyaanmu ya, contoh: `/tanya text: halo!`' },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      // Proses AI di-background lewat waitUntil() — SEKARANG dipanggil di
+      // dalam handler `fetch()` format Web Standard, sesuai contoh resmi
+      // Vercel, jadi ter-attach dengan benar ke request context.
+      waitUntil(
+        handleTanyaAsync({
+          applicationId: interaction.application_id,
+          interactionToken: interaction.token,
+          userId,
+          userText,
+        })
+      );
+
+      // Response deferred dikirim SETELAH waitUntil() didaftarkan (urutan
+      // ini tidak masalah — waitUntil cuma perlu dipanggil sebelum function
+      // benar-benar return, bukan harus setelah response dikirim).
+      return new Response(
+        JSON.stringify({ type: InteractionResponseType.DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    // Command tidak dikenali
+    return new Response(
+      JSON.stringify({
+        type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
+        data: { content: 'Command tidak dikenali.' },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
     );
-    return;
-  }
-
-  // Command tidak dikenali
-  res.status(200).json({
-    type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
-    data: { content: 'Command tidak dikenali.' },
-  });
+  },
 };
