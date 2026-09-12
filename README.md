@@ -1,3 +1,7 @@
+![maintained](https://img.shields.io/badge/maintained-no-red?logo=github&logoColor=white)
+
+
+
 # Discord AI Bot — Serverless (Vercel + HTTP Interactions)
 
 Versi rombak dari bot WebSocket (discord.js) menjadi arsitektur serverless
