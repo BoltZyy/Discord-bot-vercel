@@ -1,4 +1,4 @@
-![maintained](https://img.shields.io/badge/maintained-no-red?logo=github&logoColor=white)
+![maintained](https://img.shields.io/badge/maintained-discontinued-red?logo=github&logoColor=white)
 
 
 
